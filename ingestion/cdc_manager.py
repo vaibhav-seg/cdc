@@ -6,12 +6,13 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from ingestion.models import Connection, Pipeline, PipelineStatus, FullLoadStatus, CDCStatus
+from ingestion.models import Connection, Pipeline, PipelineStatus, FullLoadStatus, CDCStatus, PipelineMode
 from ingestion.kafka_connect_client import KafkaConnectClient
 from ingestion.debezium_config import DebeziumConfigGenerator
 from ingestion.sink_config import SinkConfigGenerator
 from ingestion.transfer import DataTransfer
 from ingestion.connectors import SQLServerConnector, PostgreSQLConnector
+from ingestion.schema_service import SchemaService
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,8 @@ class CDCManager:
         self.kafka_client = KafkaConnectClient(base_url=kafka_connect_url)
         self.connection_store = connection_store or {}
         self.pipeline_store: Dict[str, Pipeline] = {}
+        self.schema_service = SchemaService()
+        self.schema_service = SchemaService()
     
     def add_connection(self, connection: Connection) -> None:
         """Add a connection to the store.
@@ -120,9 +123,26 @@ class CDCManager:
             pipeline.full_load_status = FullLoadStatus.NOT_STARTED
             pipeline.cdc_status = CDCStatus.STARTING
             
-            # Step 1: Run full load if enabled
-            if pipeline.enable_full_load:
-                logger.info(f"Starting full load for pipeline: {pipeline.name}")
+            # Determine pipeline mode
+            mode = pipeline.mode
+            if isinstance(mode, str):
+                mode = PipelineMode(mode)
+            
+            # Step 0: Auto-create target schema/tables if enabled
+            if pipeline.auto_create_target:
+                logger.info(f"Auto-creating target schema/tables for pipeline: {pipeline.name}")
+                try:
+                    self._auto_create_target_schema(
+                        pipeline=pipeline,
+                        source_connection=source_connection,
+                        target_connection=target_connection
+                    )
+                except Exception as e:
+                    logger.warning(f"Auto-create target schema failed (continuing anyway): {e}")
+            
+            # Step 1: Run full load if mode requires it
+            if mode in [PipelineMode.FULL_LOAD_ONLY, PipelineMode.FULL_LOAD_AND_CDC]:
+                logger.info(f"Starting full load for pipeline: {pipeline.name} (mode: {mode.value})")
                 pipeline.full_load_status = FullLoadStatus.IN_PROGRESS
                 
                 full_load_result = self._run_full_load(
@@ -141,11 +161,25 @@ class CDCManager:
                     pipeline.full_load_status = FullLoadStatus.FAILED
                     raise Exception(f"Full load failed: {full_load_result.get('error')}")
             
-            # Step 2: Generate and create Debezium connector
-            logger.info(f"Creating Debezium connector for pipeline: {pipeline.name}")
+            # If mode is FULL_LOAD_ONLY, skip CDC setup
+            if mode == PipelineMode.FULL_LOAD_ONLY:
+                logger.info(f"Pipeline mode is FULL_LOAD_ONLY, skipping CDC setup")
+                pipeline.cdc_status = CDCStatus.NOT_STARTED
+                pipeline.status = PipelineStatus.RUNNING
+                result["status"] = "RUNNING"
+                result["message"] = "Full load completed. CDC is disabled for this pipeline."
+                return result
             
-            # Use schema_only if full load was done, otherwise initial
-            snapshot_mode = "schema_only" if pipeline.full_load_lsn else "initial"
+            # Step 2: Generate and create Debezium connector (for CDC modes)
+            logger.info(f"Creating Debezium connector for pipeline: {pipeline.name} (mode: {mode.value})")
+            
+            # Determine snapshot mode based on mode and full load status
+            if mode == PipelineMode.CDC_ONLY:
+                snapshot_mode = "never"  # CDC only - no snapshot, start streaming immediately
+            elif pipeline.full_load_lsn:
+                snapshot_mode = "initial_only"  # Full load done - only schema, skip data
+            else:
+                snapshot_mode = "initial"  # No full load - capture initial snapshot
             
             debezium_config = DebeziumConfigGenerator.generate_source_config(
                 pipeline_name=pipeline.name,
@@ -358,6 +392,80 @@ class CDCManager:
             topics.append(topic)
         
         return topics
+    
+    def _auto_create_target_schema(
+        self,
+        pipeline: Pipeline,
+        source_connection: Connection,
+        target_connection: Connection
+    ) -> None:
+        """Auto-create target schema and tables if enabled.
+        
+        Args:
+            pipeline: Pipeline object
+            source_connection: Source connection
+            target_connection: Target connection
+        """
+        try:
+            target_schema = pipeline.target_schema or target_connection.schema or ("public" if target_connection.database_type == "postgresql" else "dbo")
+            target_database = pipeline.target_database or target_connection.database
+            
+            # Create target schema if it doesn't exist
+            schema_result = self.schema_service.create_target_schema(
+                connection_id=target_connection.id,
+                schema_name=target_schema,
+                database=target_database
+            )
+            
+            if schema_result.get("success"):
+                if schema_result.get("created"):
+                    logger.info(f"Created target schema: {target_schema}")
+                else:
+                    logger.info(f"Target schema already exists: {target_schema}")
+            else:
+                logger.warning(f"Failed to create target schema: {schema_result.get('error')}")
+            
+            # Create target tables
+            for source_table in pipeline.source_tables:
+                # Get target table name from mapping
+                target_table = pipeline.target_table_mapping.get(source_table, source_table) if pipeline.target_table_mapping else source_table
+                
+                # Check if table exists
+                try:
+                    table_schema = self.schema_service.connection_service.get_table_schema(
+                        target_connection.id,
+                        target_table,
+                        database=target_database,
+                        schema=target_schema
+                    )
+                    
+                    if table_schema.get("success"):
+                        logger.info(f"Target table {target_table} already exists, skipping creation")
+                        continue
+                except Exception:
+                    # Table doesn't exist, create it
+                    pass
+                
+                # Create table
+                table_result = self.schema_service.create_target_table(
+                    source_connection_id=source_connection.id,
+                    target_connection_id=target_connection.id,
+                    table_name=source_table,
+                    source_database=pipeline.source_database,
+                    source_schema=pipeline.source_schema,
+                    target_database=target_database,
+                    target_schema=target_schema,
+                    target_table_name=target_table
+                )
+                
+                if table_result.get("success"):
+                    logger.info(f"Created target table: {target_table}")
+                else:
+                    logger.warning(f"Failed to create target table {target_table}: {table_result.get('error')}")
+                    
+        except Exception as e:
+            logger.error(f"Error in auto-create target schema: {e}", exc_info=True)
+            # Don't fail pipeline if auto-create fails - let it continue
     
     def stop_pipeline(self, pipeline_id: str) -> Dict[str, Any]:
         """Stop a CDC pipeline.

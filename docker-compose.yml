@@ -78,9 +78,46 @@ services:
         confluent-hub install --no-prompt confluentinc/kafka-connect-jdbc:latest || true
         /etc/confluent/docker/run
 
+  postgres-management:
+    image: postgres:15
+    hostname: postgres-management
+    container_name: postgres-management
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_DB: cdc_management
+      POSTGRES_USER: cdc_user
+      POSTGRES_PASSWORD: cdc_password
+    volumes:
+      - postgres-management-data:/var/lib/postgresql/data
+    networks:
+      - kafka-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cdc_user -d cdc_management"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    hostname: redis
+    container_name: redis
+    ports:
+      - "6379:6379"
+    networks:
+      - kafka-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 networks:
   kafka-network:
     driver: bridge
   postgres-network:
-    external: true  # Use existing PostgreSQL network
+    external: true
+
+volumes:
+  postgres-management-data:
 

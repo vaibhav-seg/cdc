@@ -247,3 +247,4 @@ if snapshot_mode in ["schema_only", "never"] and full_load_lsn:
 
 But the core functionality **already works correctly**! ✅
 
+

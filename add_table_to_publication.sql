@@ -17,3 +17,4 @@ WHERE pubname = 'cdc_publication'
 ORDER BY tablename;
 
 
+

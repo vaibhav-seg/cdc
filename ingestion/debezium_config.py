@@ -104,10 +104,16 @@ class DebeziumConfigGenerator:
         # Fix snapshot mode - PostgreSQL valid values: always, never, initial_only, initial, custom
         # Use "initial_only" if full load done (captures schema only, no data)
         # Also handle "schema_only" which is used for SQL Server but not valid for PostgreSQL
-        if snapshot_mode in ["schema_only", "never"] and full_load_lsn:
+        # For "never" mode (CDC_ONLY), keep it as "never" to start streaming immediately
+        if snapshot_mode == "never":
+            # CDC_ONLY mode - keep as "never" to start streaming without snapshot
+            snapshot_mode = "never"
+        elif snapshot_mode == "schema_only" and full_load_lsn:
             snapshot_mode = "initial_only"  # Only capture schema, skip data (already loaded)
-        elif snapshot_mode in ["schema_only", "never"]:
+        elif snapshot_mode == "schema_only":
             snapshot_mode = "initial"  # Default to initial if no full load
+        elif full_load_lsn:
+            snapshot_mode = "initial_only"  # Full load done - only schema, skip data
         
         # Use Docker hostname if specified (for Kafka Connect running in Docker)
         # Otherwise use the connection host (for local connections)

@@ -34,6 +34,21 @@ class CDCStatus(str, Enum):
     ERROR = "ERROR"
 
 
+class PipelineMode(str, Enum):
+    """Pipeline mode enumeration."""
+    FULL_LOAD_ONLY = "full_load_only"
+    CDC_ONLY = "cdc_only"
+    FULL_LOAD_AND_CDC = "full_load_and_cdc"
+
+
+class UserRole(str, Enum):
+    """User role enumeration."""
+    USER = "user"
+    OPERATOR = "operator"
+    VIEWER = "viewer"
+    ADMIN = "admin"
+
+
 class Connection:
     """Database connection model.
     
@@ -127,7 +142,11 @@ class Pipeline:
         target_database: Optional[str] = None,
         target_schema: Optional[str] = None,
         target_tables: Optional[List[str]] = None,
-        enable_full_load: bool = True,
+        mode: str = PipelineMode.FULL_LOAD_AND_CDC,
+        enable_full_load: Optional[bool] = None,  # Deprecated, use mode instead
+        auto_create_target: bool = True,
+        target_table_mapping: Optional[Dict[str, str]] = None,
+        table_filter: Optional[str] = None,
         full_load_status: str = FullLoadStatus.NOT_STARTED,
         full_load_lsn: Optional[str] = None,
         cdc_status: str = CDCStatus.NOT_STARTED,
@@ -150,7 +169,23 @@ class Pipeline:
         self.target_database = target_database
         self.target_schema = target_schema
         self.target_tables = target_tables or source_tables.copy()
-        self.enable_full_load = enable_full_load
+        
+        # Handle backward compatibility: if enable_full_load is provided, convert to mode
+        if enable_full_load is not None:
+            if enable_full_load:
+                self.mode = PipelineMode.FULL_LOAD_AND_CDC if mode == PipelineMode.FULL_LOAD_AND_CDC else PipelineMode.FULL_LOAD_ONLY
+            else:
+                self.mode = PipelineMode.CDC_ONLY
+        else:
+            self.mode = mode if isinstance(mode, str) else mode.value if hasattr(mode, 'value') else PipelineMode.FULL_LOAD_AND_CDC
+        
+        self.auto_create_target = auto_create_target
+        self.target_table_mapping = target_table_mapping or {}
+        self.table_filter = table_filter
+        
+        # Backward compatibility property
+        self.enable_full_load = self.mode in [PipelineMode.FULL_LOAD_ONLY, PipelineMode.FULL_LOAD_AND_CDC]
+        
         self.full_load_status = full_load_status
         self.full_load_lsn = full_load_lsn
         self.cdc_status = cdc_status
@@ -165,6 +200,7 @@ class Pipeline:
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert pipeline to dictionary."""
+        mode_value = self.mode.value if hasattr(self.mode, 'value') else str(self.mode)
         return {
             "id": self.id,
             "name": self.name,
@@ -176,7 +212,11 @@ class Pipeline:
             "target_database": self.target_database,
             "target_schema": self.target_schema,
             "target_tables": self.target_tables,
-            "enable_full_load": self.enable_full_load,
+            "mode": mode_value,
+            "enable_full_load": self.enable_full_load,  # Backward compatibility
+            "auto_create_target": self.auto_create_target,
+            "target_table_mapping": self.target_table_mapping,
+            "table_filter": self.table_filter,
             "full_load_status": self.full_load_status,
             "full_load_lsn": self.full_load_lsn,
             "cdc_status": self.cdc_status,

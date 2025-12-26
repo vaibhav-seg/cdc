@@ -725,8 +725,8 @@ class SQLServerConnector(BaseConnector):
         try:
             conn = self.connect()
             cursor = conn.cursor()
-            query = "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE CATALOG_NAME = ?"
-            cursor.execute(query, database)
+            cursor.execute(f"USE [{database}]")
+            cursor.execute("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME")
             schemas = [row[0] for row in cursor.fetchall()]
             cursor.close()
             conn.close()
@@ -735,6 +735,226 @@ class SQLServerConnector(BaseConnector):
         except Exception as e:
             logger.error(f"Failed to list schemas: {e}")
             raise
+
+    def list_tables(
+        self,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> List[str]:
+        """List all tables in a schema.
+
+        Args:
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            List of table names
+        """
+        database = database or self.config.get("database", "master")
+        schema = schema or self.config.get("schema", "dbo")
+        
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            cursor.execute(f"USE [{database}]")
+            cursor.execute("""
+                SELECT TABLE_NAME 
+                FROM INFORMATION_SCHEMA.TABLES 
+                WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'
+                ORDER BY TABLE_NAME
+            """, schema)
+            tables = [row[0] for row in cursor.fetchall()]
+            cursor.close()
+            conn.close()
+            logger.info(f"Found {len(tables)} tables in {database}.{schema}: {tables}")
+            return tables
+        except Exception as e:
+            logger.error(f"Failed to list tables: {e}")
+            raise
+
+    def get_table_columns(
+        self,
+        table: str,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Get column information for a table.
+
+        Args:
+            table: Table name
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            List of column dictionaries
+        """
+        database = database or self.config.get("database", "master")
+        schema = schema or self.config.get("schema", "dbo")
+        
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            cursor.execute(f"USE [{database}]")
+            
+            query = """
+                SELECT 
+                    COLUMN_NAME,
+                    DATA_TYPE,
+                    CHARACTER_MAXIMUM_LENGTH,
+                    NUMERIC_PRECISION,
+                    NUMERIC_SCALE,
+                    ORDINAL_POSITION,
+                    IS_NULLABLE,
+                    COLUMN_DEFAULT
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+                ORDER BY ORDINAL_POSITION
+            """
+            cursor.execute(query, schema, table)
+            
+            columns = []
+            for row in cursor.fetchall():
+                col_name = row[0]
+                data_type = row[1]
+                max_length = row[2]
+                precision = row[3]
+                scale = row[4]
+                
+                # Build full data type string
+                full_data_type = data_type
+                if max_length and data_type in ("varchar", "nvarchar", "char", "nchar"):
+                    full_data_type = f"{data_type}({max_length})"
+                elif precision and data_type in ("numeric", "decimal"):
+                    if scale:
+                        full_data_type = f"{data_type}({precision},{scale})"
+                    else:
+                        full_data_type = f"{data_type}({precision})"
+                
+                columns.append({
+                    "name": col_name,
+                    "data_type": full_data_type,
+                    "ordinal_position": int(row[5]),
+                    "is_nullable": row[6] == "YES",
+                    "default_value": str(row[7]) if row[7] else None
+                })
+            
+            cursor.close()
+            conn.close()
+            return columns
+            
+        except Exception as e:
+            logger.error(f"Failed to get table columns: {e}")
+            raise
+
+    def get_primary_keys(
+        self,
+        table: str,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> List[str]:
+        """Get primary key columns for a table.
+
+        Args:
+            table: Table name
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            List of primary key column names
+        """
+        database = database or self.config.get("database", "master")
+        schema = schema or self.config.get("schema", "dbo")
+        
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            cursor.execute(f"USE [{database}]")
+            
+            query = """
+                SELECT 
+                    c.name AS column_name,
+                    ic.key_ordinal AS key_order
+                FROM sys.tables t
+                INNER JOIN sys.schemas s ON t.schema_id = s.schema_id
+                INNER JOIN sys.indexes i ON t.object_id = i.object_id AND i.is_primary_key = 1
+                INNER JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+                INNER JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+                WHERE s.name = ? AND t.name = ?
+                ORDER BY ic.key_ordinal
+            """
+            cursor.execute(query, schema, table)
+            primary_keys = [row[0] for row in cursor.fetchall()]
+            
+            cursor.close()
+            conn.close()
+            return primary_keys
+            
+        except Exception as e:
+            logger.error(f"Failed to get primary keys: {e}")
+            raise
+
+    def get_table_row_count(
+        self,
+        table: str,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> int:
+        """Get row count for a table.
+
+        Args:
+            table: Table name
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            Row count
+        """
+        target_database = database or self.config.get("database", "master")
+        target_schema = schema or self.config.get("schema", "dbo")
+        
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            cursor.execute(f"USE [{target_database}]")
+            cursor.execute(f"SELECT COUNT(*) FROM [{target_schema}].[{table}]")
+            row_count = cursor.fetchone()[0]
+            result = int(row_count) if row_count else 0
+            logger.debug(f"Row count for {target_database}.{target_schema}.{table}: {result}")
+            cursor.close()
+            conn.close()
+            return result
+            
+        except Exception as e:
+            logger.error(f"Failed to get row count for {target_database}.{target_schema}.{table}: {e}", exc_info=True)
+            raise
+
+    def get_version(self) -> str:
+        """Get database version.
+
+        Returns:
+            Database version string
+        """
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            cursor.execute("SELECT @@VERSION")
+            version = cursor.fetchone()[0]
+            cursor.close()
+            conn.close()
+            return version
+        except Exception as e:
+            logger.error(f"Failed to get version: {e}")
+            raise
+
+    def disconnect(self):
+        """Close database connection if open.
+        
+        Note: SQL Server connections are typically closed after each operation.
+        This method is provided for consistency with other connectors.
+        """
+        # SQL Server connections are closed after each operation
+        # This is a no-op for consistency
+        pass
 
     def _extract_table_properties(
         self,

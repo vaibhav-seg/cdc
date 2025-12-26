@@ -64,3 +64,4 @@ python check_realtime_cdc.py
 
 **Just provide credentials - we handle everything!**
 
+

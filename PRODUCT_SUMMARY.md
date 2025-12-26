@@ -265,3 +265,4 @@ This is a **complete CDC product** where:
 
 **The core product is ready!** Users can already create CDC pipelines by just providing database credentials.
 
+

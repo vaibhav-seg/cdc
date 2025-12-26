@@ -216,3 +216,4 @@ def _ensure_slot_position(self, pipeline, source_connection, full_load_lsn):
 
 **Would you like me to implement this fix?**
 
+

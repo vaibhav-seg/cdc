@@ -4,9 +4,6 @@ __pycache__/
 *$py.class
 *.so
 .Python
-env/
-venv/
-ENV/
 build/
 develop-eggs/
 dist/
@@ -22,6 +19,22 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+MANIFEST
+venv/
+env/
+ENV/
+.venv
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+*.env
 
 # IDE
 .vscode/
@@ -33,19 +46,52 @@ wheels/
 # Logs
 *.log
 logs/
+kafka/logs/
 
-# Environment variables
-.env
-.env.local
+# Node
+node_modules/
+.next/
+out/
+dist/
+build/
+.npm
+.pnpm-store/
 
 # OS
 .DS_Store
 Thumbs.db
+desktop.ini
 
-# Kafka logs
+# Secrets and tokens
+*.pat
+*.key
+*.pem
+*.p12
+secrets/
+credentials/
+
+# Kafka
 kafka/logs/
 
 # Temporary files
 *.tmp
-*.bak
+*.temp
+.cache/
 
+# Alembic
+alembic.ini.bak
+
+# Test files
+test_*.py
+*_test.py
+
+# Documentation builds
+docs/_build/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Coverage
+.coverage
+htmlcov/
+.pytest_cache/

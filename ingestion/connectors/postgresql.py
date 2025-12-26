@@ -889,6 +889,47 @@ class PostgreSQLConnector(BaseConnector):
         
         return result
 
+    def list_tables(
+        self,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> List[str]:
+        """List all tables in a schema.
+        
+        Args:
+            database: Database name (optional)
+            schema: Schema name (optional)
+            
+        Returns:
+            List of table names
+        """
+        database = database or self.config.get("database")
+        schema = schema or self.config.get("schema", "public")
+        
+        if not database:
+            raise ValueError("Database name is required")
+        
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            
+            query = """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = %s
+                    AND table_type IN ('BASE TABLE', 'VIEW')
+                ORDER BY table_name
+            """
+            cursor.execute(query, (schema,))
+            tables = [row[0] for row in cursor.fetchall()]
+            cursor.close()
+            conn.close()
+            
+            return tables
+        except Exception as e:
+            logger.error(f"Error listing tables: {e}", exc_info=True)
+            raise
+
     def get_cdc_tables(self, database: Optional[str] = None, schema: Optional[str] = None) -> List[str]:
         """Get list of tables available for CDC.
         
@@ -902,7 +943,305 @@ class PostgreSQLConnector(BaseConnector):
         Returns:
             List of table names
         """
+        return self.list_tables(database=database, schema=schema)
+
+    def list_databases(self) -> List[str]:
+        """List all databases accessible to the user.
+
+        Returns:
+            List of database names
+        """
+        try:
+            # Connect to default 'postgres' database to list all databases
+            original_db = self.config.get("database")
+            self.config["database"] = "postgres"
+            conn = self.connect()
+            cursor = conn.cursor()
+            
+            cursor.execute("SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname")
+            databases = [row[0] for row in cursor.fetchall()]
+            
+            cursor.close()
+            conn.close()
+            
+            # Restore original database
+            if original_db:
+                self.config["database"] = original_db
+            else:
+                self.config.pop("database", None)
+            
+            logger.info(f"Found {len(databases)} databases: {databases}")
+            return databases
+        except Exception as e:
+            logger.error(f"Failed to list databases: {e}")
+            raise
+
+    def list_schemas(self, database: Optional[str] = None) -> List[str]:
+        """List all schemas in a database.
+
+        Args:
+            database: Database name (uses config default if not provided)
+
+        Returns:
+            List of schema names
+        """
+        database = database or self.config.get("database")
+        if not database:
+            raise ValueError("Database name is required")
+        
+        try:
+            original_db = self.config.get("database")
+            self.config["database"] = database
+            conn = self.connect()
+            cursor = conn.cursor()
+            
+            cursor.execute("""
+                SELECT schema_name 
+                FROM information_schema.schemata 
+                WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+                ORDER BY schema_name
+            """)
+            schemas = [row[0] for row in cursor.fetchall()]
+            
+            cursor.close()
+            conn.close()
+            
+            # Restore original database
+            if original_db:
+                self.config["database"] = original_db
+            else:
+                self.config.pop("database", None)
+            
+            logger.info(f"Found {len(schemas)} schemas in {database}: {schemas}")
+            return schemas
+        except Exception as e:
+            logger.error(f"Failed to list schemas: {e}")
+            raise
+
+    def get_table_columns(
+        self,
+        table: str,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Get column information for a table.
+
+        Args:
+            table: Table name
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            List of column dictionaries
+        """
+        database = database or self.config.get("database")
         schema = schema or self.config.get("schema", "public")
-        schema_info = self.extract_schema(database=database, schema=schema)
-        return [table["name"] for table in schema_info.get("tables", [])]
+        
+        if not database:
+            raise ValueError("Database name is required")
+        
+        conn = self.connect()
+        cursor = conn.cursor(cursor_factory=RealDictCursor)
+        
+        try:
+            query = """
+                SELECT 
+                    column_name,
+                    data_type,
+                    character_maximum_length,
+                    numeric_precision,
+                    numeric_scale,
+                    ordinal_position,
+                    is_nullable,
+                    column_default,
+                    udt_name
+                FROM information_schema.columns
+                WHERE table_catalog = %s
+                    AND table_schema = %s
+                    AND table_name = %s
+                ORDER BY ordinal_position
+            """
+            cursor.execute(query, (database, schema, table))
+            
+            columns = []
+            for row in cursor.fetchall():
+                col_name = row["column_name"]
+                data_type = row["data_type"]
+                max_length = row["character_maximum_length"]
+                precision = row["numeric_precision"]
+                scale = row["numeric_scale"]
+                
+                # Build full data type string
+                full_data_type = data_type
+                if max_length and data_type in ("character varying", "varchar", "character", "char"):
+                    full_data_type = f"{data_type}({max_length})"
+                elif precision and data_type in ("numeric", "decimal"):
+                    if scale:
+                        full_data_type = f"{data_type}({precision},{scale})"
+                    else:
+                        full_data_type = f"{data_type}({precision})"
+                
+                columns.append({
+                    "name": col_name,
+                    "data_type": full_data_type,
+                    "udt_name": row["udt_name"],
+                    "ordinal_position": int(row["ordinal_position"]),
+                    "is_nullable": row["is_nullable"] == "YES",
+                    "default_value": str(row["column_default"]) if row["column_default"] else None
+                })
+            
+            return columns
+            
+        except Exception as e:
+            logger.error(f"Failed to get table columns: {e}")
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_primary_keys(
+        self,
+        table: str,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> List[str]:
+        """Get primary key columns for a table.
+
+        Args:
+            table: Table name
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            List of primary key column names
+        """
+        database = database or self.config.get("database")
+        schema = schema or self.config.get("schema", "public")
+        
+        if not database:
+            raise ValueError("Database name is required")
+        
+        conn = self.connect()
+        cursor = conn.cursor()
+        
+        try:
+            query = """
+                SELECT a.attname
+                FROM pg_index i
+                JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+                JOIN pg_class c ON c.oid = i.indrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE i.indisprimary = true
+                    AND n.nspname = %s
+                    AND c.relname = %s
+                ORDER BY a.attnum
+            """
+            cursor.execute(query, (schema, table))
+            primary_keys = [row[0] for row in cursor.fetchall()]
+            
+            return primary_keys
+            
+        except Exception as e:
+            logger.error(f"Failed to get primary keys: {e}")
+            raise
+        finally:
+            cursor.close()
+            conn.close()
+
+    def get_table_row_count(
+        self,
+        table: str,
+        database: Optional[str] = None,
+        schema: Optional[str] = None
+    ) -> int:
+        """Get row count for a table.
+
+        Args:
+            table: Table name
+            database: Database name (optional)
+            schema: Schema name (optional)
+
+        Returns:
+            Row count
+        """
+        target_database = database or self.config.get("database")
+        target_schema = schema or self.config.get("schema", "public")
+        
+        if not target_database:
+            raise ValueError("Database name is required")
+        
+        # Create connection to the target database
+        # If database is different from config, we need to connect to that database
+        conn = None
+        try:
+            host = self.config["host"]
+            port = self.config.get("port", 5432)
+            user = self.config["user"]
+            password = self.config["password"]
+            
+            # Connect to the target database
+            conn = psycopg2.connect(
+                host=host,
+                port=port,
+                database=target_database,  # Use target database
+                user=user,
+                password=password,
+                connect_timeout=30,
+                sslmode='disable'
+            )
+            conn.autocommit = True
+            
+            cursor = conn.cursor()
+            
+            try:
+                query = sql.SQL("SELECT COUNT(*) FROM {}.{}").format(
+                    sql.Identifier(target_schema),
+                    sql.Identifier(table)
+                )
+                cursor.execute(query)
+                row_count = cursor.fetchone()[0]
+                result = int(row_count) if row_count else 0
+                logger.debug(f"Row count for {target_database}.{target_schema}.{table}: {result}")
+                return result
+                
+            except Exception as e:
+                logger.error(f"Failed to get row count for {target_database}.{target_schema}.{table}: {e}", exc_info=True)
+                raise
+            finally:
+                cursor.close()
+                
+        except Exception as e:
+            logger.error(f"Failed to connect or get row count: {e}", exc_info=True)
+            raise
+        finally:
+            if conn:
+                conn.close()
+
+    def get_version(self) -> str:
+        """Get database version.
+
+        Returns:
+            Database version string
+        """
+        try:
+            conn = self.connect()
+            cursor = conn.cursor()
+            cursor.execute("SELECT version()")
+            version = cursor.fetchone()[0]
+            cursor.close()
+            conn.close()
+            return version
+        except Exception as e:
+            logger.error(f"Failed to get version: {e}")
+            raise
+
+    def disconnect(self):
+        """Close database connection if open.
+        
+        Note: PostgreSQL connections are typically closed after each operation.
+        This method is provided for consistency with other connectors.
+        """
+        # PostgreSQL connections are closed after each operation
+        # This is a no-op for consistency
+        pass
 
